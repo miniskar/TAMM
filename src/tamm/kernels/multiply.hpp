@@ -4,7 +4,9 @@
 #include "tamm/kernels/assign.hpp"
 #include "tamm/types.hpp"
 
+#include <algorithm>
 #include <complex>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <cstring> // for std::memset
@@ -13,6 +15,9 @@
 #include <vector>
 
 #include "gpu_permute.hpp"
+#if defined(USE_IRIS) && defined(USE_CUDA)
+#include "tamm/kernels/gpu_permute_iris.hpp"
+#endif
 #include "tamm/op_profiler.hpp"
 #include "tamm/rmm_memory_pool.hpp"
 #include "tamm/utils.hpp"
@@ -232,22 +237,18 @@ void permute_output(ExecutionHW hw, gpuStream_t& thandle, bool gpu_trans, T1* ci
   assign<T1>(cbuf, cdims, clabels, T1{1}, cinter_buf, cinter_dims, cinter_labels, is_assign);
 }
 
-template<typename T, typename T1, typename T2, typename T3>
-void block_multiply(
-#if defined(USE_CUDA) || defined(USE_HIP) || defined(USE_DPCPP)
-  T2*& th_a, T3*& th_b,
-#endif
-  gpuStream_t& thandle, T alpha, const T2* abuf, const SizeVec& adims, const IntLabelVec& alabels,
-  const T3* bbuf, const SizeVec& bdims, const IntLabelVec& blabels, T beta, T1* cbuf,
-  const SizeVec& cdims, const IntLabelVec& clabels, ExecutionHW hw, bool is_assign,
-  T1*& cinter_buf_dev, T1*& cinter_tmp_buf_dev) {
+// How block_multiply arranges A, B and C for the GEMMs: the batch, outer, inner and reduce labels,
+// A and B permuted to (reduce, batch, outer, inner), C computed as (batch, a-outer, b-outer).
+struct BlockLayout {
+  IntLabelVec ainter_labels, binter_labels, cinter_labels;
+  SizeVec     ainter_dims, binter_dims, cinter_dims;
+  int         B = 1, M = 1, N = 1, K = 1, AR = 1, BR = 1;
+};
 
-  const Size asize = std::accumulate(adims.begin(), adims.end(), Size{1}, std::multiplies<Size>());
-  const Size bsize = std::accumulate(bdims.begin(), bdims.end(), Size{1}, std::multiplies<Size>());
-  const Size csize = std::accumulate(cdims.begin(), cdims.end(), Size{1}, std::multiplies<Size>());
-
-  EXPECTS(abuf != nullptr && bbuf != nullptr && cbuf != nullptr);
-
+inline BlockLayout block_layout(const SizeVec& adims, const IntLabelVec& alabels,
+                                const SizeVec& bdims, const IntLabelVec& blabels,
+                                const SizeVec& cdims, const IntLabelVec& clabels) {
+  BlockLayout L;
   IntLabelVec asorted_labels{alabels}, bsorted_labels{blabels}, csorted_labels{clabels};
   std::sort(asorted_labels.begin(), asorted_labels.end());
   std::sort(bsorted_labels.begin(), bsorted_labels.end());
@@ -257,7 +258,12 @@ void block_multiply(
     breduce_labels;
   std::vector<Size> inner_dims, aouter_dims, bouter_dims, batch_dims, areduce_dims, breduce_dims;
 
-  int B = 1, M = 1, N = 1, K = 1, AR = 1, BR = 1;
+  int& B = L.B;
+  int& M = L.M;
+  int& N = L.N;
+  int& K = L.K;
+  int& AR = L.AR;
+  int& BR = L.BR;
   for(size_t i = 0; i < cdims.size(); i++) {
     const auto& lbl     = clabels[i];
     bool        is_in_a = std::binary_search(asorted_labels.begin(), asorted_labels.end(), lbl);
@@ -324,33 +330,322 @@ void block_multiply(
     }
   }
 
-  std::vector<IntLabel> ainter_labels{areduce_labels};
-  ainter_labels.insert(ainter_labels.end(), batch_labels.begin(), batch_labels.end());
-  ainter_labels.insert(ainter_labels.end(), aouter_labels.begin(), aouter_labels.end());
-  ainter_labels.insert(ainter_labels.end(), inner_labels.begin(), inner_labels.end());
+  L.ainter_labels = areduce_labels;
+  L.ainter_labels.insert(L.ainter_labels.end(), batch_labels.begin(), batch_labels.end());
+  L.ainter_labels.insert(L.ainter_labels.end(), aouter_labels.begin(), aouter_labels.end());
+  L.ainter_labels.insert(L.ainter_labels.end(), inner_labels.begin(), inner_labels.end());
 
-  std::vector<IntLabel> binter_labels{breduce_labels};
-  binter_labels.insert(binter_labels.end(), batch_labels.begin(), batch_labels.end());
-  binter_labels.insert(binter_labels.end(), inner_labels.begin(), inner_labels.end());
-  binter_labels.insert(binter_labels.end(), bouter_labels.begin(), bouter_labels.end());
+  L.binter_labels = breduce_labels;
+  L.binter_labels.insert(L.binter_labels.end(), batch_labels.begin(), batch_labels.end());
+  L.binter_labels.insert(L.binter_labels.end(), inner_labels.begin(), inner_labels.end());
+  L.binter_labels.insert(L.binter_labels.end(), bouter_labels.begin(), bouter_labels.end());
 
-  std::vector<IntLabel> cinter_labels{batch_labels};
-  cinter_labels.insert(cinter_labels.end(), aouter_labels.begin(), aouter_labels.end());
-  cinter_labels.insert(cinter_labels.end(), bouter_labels.begin(), bouter_labels.end());
+  L.cinter_labels = batch_labels;
+  L.cinter_labels.insert(L.cinter_labels.end(), aouter_labels.begin(), aouter_labels.end());
+  L.cinter_labels.insert(L.cinter_labels.end(), bouter_labels.begin(), bouter_labels.end());
 
-  SizeVec ainter_dims{areduce_dims};
-  ainter_dims.insert(ainter_dims.end(), batch_dims.begin(), batch_dims.end());
-  ainter_dims.insert(ainter_dims.end(), aouter_dims.begin(), aouter_dims.end());
-  ainter_dims.insert(ainter_dims.end(), inner_dims.begin(), inner_dims.end());
+  L.ainter_dims = areduce_dims;
+  L.ainter_dims.insert(L.ainter_dims.end(), batch_dims.begin(), batch_dims.end());
+  L.ainter_dims.insert(L.ainter_dims.end(), aouter_dims.begin(), aouter_dims.end());
+  L.ainter_dims.insert(L.ainter_dims.end(), inner_dims.begin(), inner_dims.end());
 
-  SizeVec binter_dims{breduce_dims};
-  binter_dims.insert(binter_dims.end(), batch_dims.begin(), batch_dims.end());
-  binter_dims.insert(binter_dims.end(), inner_dims.begin(), inner_dims.end());
-  binter_dims.insert(binter_dims.end(), bouter_dims.begin(), bouter_dims.end());
+  L.binter_dims = breduce_dims;
+  L.binter_dims.insert(L.binter_dims.end(), batch_dims.begin(), batch_dims.end());
+  L.binter_dims.insert(L.binter_dims.end(), inner_dims.begin(), inner_dims.end());
+  L.binter_dims.insert(L.binter_dims.end(), bouter_dims.begin(), bouter_dims.end());
 
-  SizeVec cinter_dims{batch_dims};
-  cinter_dims.insert(cinter_dims.end(), aouter_dims.begin(), aouter_dims.end());
-  cinter_dims.insert(cinter_dims.end(), bouter_dims.begin(), bouter_dims.end());
+  L.cinter_dims = batch_dims;
+  L.cinter_dims.insert(L.cinter_dims.end(), aouter_dims.begin(), aouter_dims.end());
+  L.cinter_dims.insert(L.cinter_dims.end(), bouter_dims.begin(), bouter_dims.end());
+
+  return L;
+}
+
+#if defined(USE_IRIS) && defined(USE_CUDA)
+// TAMM_IRIS_BLOCK=1: the GPU part of block_multiply below (permute_inputs, gemm_wrapper,
+// permute_output) as one IRIS task (gpu_permute_iris.hpp). Returns false, having done nothing,
+// when that path is off or doesn't apply.
+template<typename T, typename T1>
+bool iris_block_multiply(ExecutionHW hw, gpuStream_t& thandle, T alpha, T beta, const T1* abuf,
+                         size_t asize, const SizeVec& adims, const IntLabelVec& alabels,
+                         const IntLabelVec& ainter_labels, const T1* bbuf, size_t bsize,
+                         const SizeVec& bdims, const IntLabelVec& blabels,
+                         const IntLabelVec& binter_labels, const SizeVec& cinter_dims,
+                         const IntLabelVec& cinter_labels, const IntLabelVec& clabels, int AR,
+                         int BR, int B, int M, int N, int K, T1* ainter_buf_dev,
+                         T1* binter_buf_dev, T1* cinter_buf_dev, T1* cinter_tmp_buf_dev,
+                         GpuPermuteStaging& staging) {
+  if constexpr(gpu::iris_permute::block_supported<T1>) {
+    if(hw != ExecutionHW::GPU) return false;
+    const int devno = gpu::iris_permute::block_device();
+    if(devno < 0) return false;
+    std::span<T1> a_in = allocate_device_buffer<T1>(hw, asize);
+    std::span<T1> b_in = allocate_device_buffer<T1>(hw, bsize);
+
+    gpu::iris_permute::BlockItem<T1> item{};
+    item.abuf  = abuf;
+    item.bbuf  = bbuf;
+    item.asize = asize;
+    item.bsize = bsize;
+    item.pa    = gpu::iris_permute::make_permute_step(adims, alabels, ainter_labels);
+    item.pb    = gpu::iris_permute::make_permute_step(bdims, blabels, binter_labels);
+    item.AR    = AR;
+    item.BR    = BR;
+    item.K     = K;
+
+    gpu::iris_permute::BlockGroup<T1> group{};
+    group.c_tmp     = cinter_tmp_buf_dev; // cleared by the caller, accumulated across calls
+    group.c_out     = cinter_buf_dev;
+    group.pc        = gpu::iris_permute::make_permute_step(cinter_dims, cinter_labels, clabels);
+    group.B         = B;
+    group.M         = M;
+    group.N         = N;
+    group.alpha     = static_cast<T1>(alpha);
+    group.beta      = static_cast<T1>(beta);
+    group.nitems    = 1;
+    group.permute_c = 1;
+
+    gpu::iris_permute::BlockMultiplyArgs<T1> args{};
+    args.items   = &item;
+    args.nitems  = 1;
+    args.groups  = &group;
+    args.ngroups = 1;
+    args.a_in    = a_in.data();
+    args.b_in    = b_in.data();
+    args.a_inter = ainter_buf_dev;
+    args.b_inter = binter_buf_dev;
+    gpu::iris_permute::block_multiply<T1>(devno, args, thandle);
+
+    // Returned to the pool by block_multiply's end, as permute_inputs' staging.
+    staging.a = std::as_writable_bytes(a_in);
+    staging.b = std::as_writable_bytes(b_in);
+    return true;
+  }
+  return false;
+}
+
+// TAMM_IRIS_BLOCK=1 for MultOp's block loops: block multiplies go to IRIS in batches, one IRIS
+// task per batch instead of one per block multiply. A batch holds C blocks (groups), each with the
+// block multiplies of its reduction loop (gpu_permute_iris.hpp, BlockGroup / BlockItem):
+//   IrisBlockBatch<T1> batch;
+//   if(batch.begin(hw)) {
+//     for each C block: batch.open_c(cbuf, csize, done);
+//                       for each (A, B): batch.add(thandle, ...);
+//                       batch.close_c(thandle);
+//     batch.flush(thandle);
+//   }
+// When a C block's last task is done, cbuf += C and then done() runs (e.g. the add to the C tensor
+// and freeing cbuf). The batch owns each C block's device buffers, cleared by the task, and the
+// host A, B buffers given to add() (from the host memory pool), returned once their task is done.
+// It flushes itself at the TAMM_IRIS_BATCH (block multiplies) / TAMM_IRIS_BATCH_MB (host A, B and C
+// bytes) limits; a C block cut by a flush keeps accumulating on the device in the next task.
+template<typename T1>
+class IrisBlockBatch {
+public:
+  IrisBlockBatch() = default;
+  IrisBlockBatch(const IrisBlockBatch&)            = delete;
+  IrisBlockBatch& operator=(const IrisBlockBatch&) = delete;
+  ~IrisBlockBatch() { EXPECTS(items_.empty() && groups_.empty()); }
+
+  // True when block multiplies go through the batch.
+  bool begin(ExecutionHW hw) {
+    if constexpr(gpu::iris_permute::block_supported<T1>) {
+      if(hw != ExecutionHW::GPU) return false;
+      devno_ = gpu::iris_permute::block_device();
+      if(devno_ < 0) return false;
+      limits_ = gpu::iris_permute::block_batch_limits();
+      return true;
+    }
+    return false;
+  }
+
+  bool active() const { return devno_ >= 0; }
+
+  void open_c(T1* cbuf, size_t csize, std::function<void()> done) {
+    EXPECTS(active() && (groups_.empty() || groups_.back().closed));
+    Group g;
+    g.cbuf   = cbuf;
+    g.csize  = csize;
+    g.done   = std::move(done);
+    g.c_tmp  = allocate_device_buffer<T1>(ExecutionHW::GPU, csize);
+    g.c_out  = allocate_device_buffer<T1>(ExecutionHW::GPU, csize);
+    g.c_host = RMMMemoryManager::getInstance().getHostMemoryPool().template allocate_span<T1>(csize);
+    g.first  = items_.size();
+    groups_.push_back(std::move(g));
+    bytes_ += 3 * csize * sizeof(T1);
+  }
+
+  // Queues C += alpha * A * B into the open C block (beta: block_multiply's scale of the running
+  // GEMM result).
+  template<typename T>
+  void add(gpuStream_t& thandle, T alpha, T beta, std::span<T1> abuf, const SizeVec& adims,
+           const IntLabelVec& alabels, std::span<T1> bbuf, const SizeVec& bdims,
+           const IntLabelVec& blabels, const SizeVec& cdims, const IntLabelVec& clabels) {
+    EXPECTS(active() && !groups_.empty() && !groups_.back().closed);
+    Group&            g = groups_.back();
+    const BlockLayout L = block_layout(adims, alabels, bdims, blabels, cdims, clabels);
+    gpu::iris_permute::count_block_multiply(static_cast<size_t>(L.AR) * L.BR * L.B);
+    if(!g.shaped) {
+      g.shaped = true;
+      g.B      = L.B;
+      g.M      = L.M;
+      g.N      = L.N;
+      g.alpha  = static_cast<T1>(alpha);
+      g.beta   = static_cast<T1>(beta);
+      g.pc     = gpu::iris_permute::make_permute_step(L.cinter_dims, L.cinter_labels, clabels);
+    }
+    // One C block: the same GEMM shape and scales for every item.
+    EXPECTS(L.B == g.B && L.M == g.M && L.N == g.N && static_cast<T1>(alpha) == g.alpha &&
+            static_cast<T1>(beta) == g.beta);
+
+    gpu::iris_permute::BlockItem<T1> item{};
+    item.abuf  = abuf.data();
+    item.bbuf  = bbuf.data();
+    item.asize = abuf.size();
+    item.bsize = bbuf.size();
+    item.pa    = gpu::iris_permute::make_permute_step(adims, alabels, L.ainter_labels);
+    item.pb    = gpu::iris_permute::make_permute_step(bdims, blabels, L.binter_labels);
+    item.AR    = L.AR;
+    item.BR    = L.BR;
+    item.K     = L.K;
+    items_.push_back(item);
+    inputs_.push_back(abuf);
+    inputs_.push_back(bbuf);
+    max_asize_ = std::max(max_asize_, abuf.size());
+    max_bsize_ = std::max(max_bsize_, bbuf.size());
+    bytes_ += abuf.size_bytes() + bbuf.size_bytes();
+    if(over_limits()) flush(thandle);
+  }
+
+  void close_c(gpuStream_t& thandle) {
+    EXPECTS(!groups_.empty() && !groups_.back().closed);
+    groups_.back().closed = true;
+    if(over_limits()) flush(thandle);
+  }
+
+  // Runs everything queued as one IRIS task, waits for it, and completes the closed C blocks.
+  void flush(gpuStream_t& thandle) {
+    if(groups_.empty()) return;
+    std::vector<gpu::iris_permute::BlockGroup<T1>> segs;
+    segs.reserve(groups_.size());
+    for(Group& g: groups_) {
+      const size_t                      end = items_.size();
+      gpu::iris_permute::BlockGroup<T1> s{};
+      s.c_tmp     = g.c_tmp.data();
+      s.c_out     = g.c_out.data();
+      s.c_host    = g.c_host.data();
+      s.csize     = g.csize;
+      s.pc        = g.pc;
+      s.B         = g.B;
+      s.M         = g.M;
+      s.N         = g.N;
+      s.alpha     = g.alpha;
+      s.beta      = g.beta;
+      s.first     = g.first;
+      s.nitems    = (&g == &groups_.back() ? end : (&g + 1)->first) - g.first;
+      s.clear     = !g.cleared;
+      s.permute_c = g.closed;
+      s.copy_out  = g.closed;
+      segs.push_back(s);
+    }
+    std::span<T1> a_in    = allocate_device_buffer<T1>(ExecutionHW::GPU, max_asize_);
+    std::span<T1> b_in    = allocate_device_buffer<T1>(ExecutionHW::GPU, max_bsize_);
+    std::span<T1> a_inter = allocate_device_buffer<T1>(ExecutionHW::GPU, max_asize_);
+    std::span<T1> b_inter = allocate_device_buffer<T1>(ExecutionHW::GPU, max_bsize_);
+
+    gpu::iris_permute::BlockMultiplyArgs<T1> args{};
+    args.items   = items_.data();
+    args.nitems  = items_.size();
+    args.groups  = segs.data();
+    args.ngroups = segs.size();
+    args.a_in    = a_in.data();
+    args.b_in    = b_in.data();
+    args.a_inter = a_inter.data();
+    args.b_inter = b_inter.data();
+    gpu::iris_permute::block_multiply<T1>(devno_, args, thandle); // returns when done
+
+    free_device_buffer(ExecutionHW::GPU, a_in);
+    free_device_buffer(ExecutionHW::GPU, b_in);
+    free_device_buffer(ExecutionHW::GPU, a_inter);
+    free_device_buffer(ExecutionHW::GPU, b_inter);
+    auto& host_pool = RMMMemoryManager::getInstance().getHostMemoryPool();
+    for(auto& buf: inputs_) host_pool.deallocate(buf);
+    inputs_.clear();
+    items_.clear();
+    max_asize_ = max_bsize_ = bytes_ = 0;
+
+    // Finish the closed C blocks; an open one (cut by a limit) continues in the next task.
+    std::vector<Group> open;
+    for(Group& g: groups_) {
+      if(!g.closed) {
+        g.cleared = true;
+        g.first   = 0;
+        bytes_ += 3 * g.csize * sizeof(T1);
+        open.push_back(std::move(g));
+        continue;
+      }
+      blas::axpy(g.csize, T1{1}, g.c_host.data(), 1, g.cbuf, 1);
+      free_device_buffer(ExecutionHW::GPU, g.c_tmp);
+      free_device_buffer(ExecutionHW::GPU, g.c_out);
+      host_pool.deallocate(g.c_host);
+      if(g.done) g.done();
+    }
+    groups_ = std::move(open);
+  }
+
+private:
+  struct Group {
+    T1*                            cbuf  = nullptr;
+    size_t                         csize = 0;
+    std::function<void()>          done;
+    std::span<T1>                  c_tmp, c_out, c_host;
+    gpu::iris_permute::PermuteStep pc{};
+    int                            B = 1, M = 1, N = 1;
+    T1                             alpha{}, beta{};
+    size_t                         first   = 0; // its first item in items_
+    bool                           shaped  = false;
+    bool                           cleared = false; // a task has cleared its device buffers
+    bool                           closed  = false;
+  };
+
+  bool over_limits() const {
+    return (limits_.max_items > 0 && items_.size() >= limits_.max_items) ||
+           bytes_ >= limits_.max_bytes;
+  }
+
+  int                                           devno_ = -1;
+  gpu::iris_permute::BatchLimits                limits_{};
+  std::vector<Group>                            groups_;
+  std::vector<gpu::iris_permute::BlockItem<T1>> items_;
+  std::vector<std::span<T1>>                    inputs_;
+  size_t                                        max_asize_ = 0, max_bsize_ = 0, bytes_ = 0;
+};
+#endif
+
+template<typename T, typename T1, typename T2, typename T3>
+void block_multiply(
+#if defined(USE_CUDA) || defined(USE_HIP) || defined(USE_DPCPP)
+  T2*& th_a, T3*& th_b,
+#endif
+  gpuStream_t& thandle, T alpha, const T2* abuf, const SizeVec& adims, const IntLabelVec& alabels,
+  const T3* bbuf, const SizeVec& bdims, const IntLabelVec& blabels, T beta, T1* cbuf,
+  const SizeVec& cdims, const IntLabelVec& clabels, ExecutionHW hw, bool is_assign,
+  T1*& cinter_buf_dev, T1*& cinter_tmp_buf_dev) {
+
+  const Size asize = std::accumulate(adims.begin(), adims.end(), Size{1}, std::multiplies<Size>());
+  const Size bsize = std::accumulate(bdims.begin(), bdims.end(), Size{1}, std::multiplies<Size>());
+  const Size csize = std::accumulate(cdims.begin(), cdims.end(), Size{1}, std::multiplies<Size>());
+
+  EXPECTS(abuf != nullptr && bbuf != nullptr && cbuf != nullptr);
+
+  const BlockLayout L = block_layout(adims, alabels, bdims, blabels, cdims, clabels);
+  const IntLabelVec& ainter_labels = L.ainter_labels;
+  const IntLabelVec& binter_labels = L.binter_labels;
+  const IntLabelVec& cinter_labels = L.cinter_labels;
+  const SizeVec&     ainter_dims   = L.ainter_dims;
+  const SizeVec&     binter_dims   = L.binter_dims;
+  const SizeVec&     cinter_dims   = L.cinter_dims;
+  int                B = L.B, M = L.M, N = L.N, K = L.K, AR = L.AR, BR = L.BR;
 
   // int ainter_ld  = K;
   // int binter_ld  = N;
@@ -360,6 +655,11 @@ void block_multiply(
   // int bbatch_ld  = K * N;
   // int areduce_ld = B * abatch_ld;
   // int breduce_ld = B * bbatch_ld;
+
+#if defined(USE_IRIS) && defined(USE_CUDA)
+  if(hw == ExecutionHW::GPU)
+    gpu::iris_permute::count_block_multiply(static_cast<size_t>(AR) * BR * B);
+#endif
 
   bool gpu_trans = false;
   // Input staging for the GPU path; returned to the pool under the
@@ -382,6 +682,15 @@ void block_multiply(
 
   // dgemm
   if constexpr(std::is_same_v<T1, T2> && std::is_same_v<T1, T3>) { // R=RxR, C=CxC
+#if defined(USE_IRIS) && defined(USE_CUDA)
+    gpu_trans = iris_block_multiply<T, T1>(
+      hw, thandle, alpha, beta, abuf, asize.value(), adims, alabels, ainter_labels, bbuf,
+      bsize.value(), bdims, blabels, binter_labels, cinter_dims, cinter_labels, clabels, AR, BR, B,
+      M, N, K, ainter_buf_dev, binter_buf_dev, cinter_buf_dev, cinter_tmp_buf_dev,
+      permute_staging);
+    if(!gpu_trans)
+#endif
+    {
     std::span<T2> ainter_span = allocate_host_buffer<T2>(hw, asize.value());
     std::span<T3> binter_span = allocate_host_buffer<T3>(hw, bsize.value());
     T2*           ainter_buf  = ainter_span.data();
@@ -404,6 +713,7 @@ void block_multiply(
 
     free_host_buffer(hw, ainter_span);
     free_host_buffer(hw, binter_span);
+    }
   }
   else {
     T2* abufp = const_cast<T2*>(abuf);
@@ -672,6 +982,22 @@ void block_multiply(
   free_host_buffer(hw, cinter_span);
 
 } // block_multiply()
+
+#if !(defined(USE_IRIS) && defined(USE_CUDA))
+// Without IRIS the batch is never active (see the IRIS version above).
+template<typename T1>
+class IrisBlockBatch {
+public:
+  bool begin(ExecutionHW) { return false; }
+  bool active() const { return false; }
+  void open_c(T1*, size_t, std::function<void()>) {}
+  template<typename T>
+  void add(gpuStream_t&, T, T, std::span<T1>, const SizeVec&, const IntLabelVec&, std::span<T1>,
+           const SizeVec&, const IntLabelVec&, const SizeVec&, const IntLabelVec&) {}
+  void close_c(gpuStream_t&) {}
+  void flush(gpuStream_t&) {}
+};
+#endif
 
 } // namespace kernels
 

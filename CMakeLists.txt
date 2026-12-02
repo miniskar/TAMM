@@ -81,6 +81,29 @@ set(GIT_FAIL_IF_NONZERO_EXIT FALSE)
 set(GIT_ONLY_TRACK_DIRS src)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_watcher.cmake)
 
+# IRIS (-DUSE_IRIS=ON -DIRIS_ROOT=<iris install>): in CUDA builds, gpu::permute can run as an IRIS
+# task (TAMM_IRIS_PERMUTE=1 at run time; src/tamm/kernels/gpu_permute_iris.hpp). CMakeBuild
+# forwards only a fixed set of options to the inner TAMM build, so the define and IRIS's include
+# directory travel in MODULE_CXX_FLAGS (-> TAMM_CXX_FLAGS, also exported to TAMM's users) and the
+# library in TAMM_EXTRA_LIBS. The include directory goes as -DTAMM_IRIS_INCLUDE_DIR=<dir>, not -I:
+# CMakeBuild hands TAMM's compile options to dependent builds as -D cache arguments, where a bare
+# -I element corrupts the neighbouring variables. src/tamm/CMakeLists.txt adds it to the IRIS
+# sources; TAMM's installed headers don't include IRIS's.
+option(USE_IRIS "GPU permute as IRIS tasks (CUDA builds)" OFF)
+if(USE_IRIS)
+  if(NOT IRIS_ROOT AND DEFINED ENV{IRIS})
+    set(IRIS_ROOT $ENV{IRIS})   # exported by <iris-install>/setup.source
+  endif()
+  if(NOT IRIS_ROOT OR NOT EXISTS "${IRIS_ROOT}/include/iris/iris_runtime.h")
+    message(FATAL_ERROR "USE_IRIS=ON: set -DIRIS_ROOT=<iris install prefix> (containing include/iris/iris_runtime.h)")
+  endif()
+  find_library(IRIS_LIBRARY iris PATHS "${IRIS_ROOT}/lib" "${IRIS_ROOT}/lib64" NO_DEFAULT_PATH REQUIRED)
+  get_filename_component(IRIS_LIBDIR "${IRIS_LIBRARY}" DIRECTORY)
+  message(STATUS "IRIS enabled: ${IRIS_ROOT} (${IRIS_LIBRARY})")
+  list(APPEND MODULE_CXX_FLAGS -DUSE_IRIS -DTAMM_IRIS_INCLUDE_DIR=${IRIS_ROOT}/include)
+  string(STRIP "${TAMM_EXTRA_LIBS} -Wl,-rpath,${IRIS_LIBDIR} ${IRIS_LIBRARY}" TAMM_EXTRA_LIBS)
+endif()
+
 set(BUILD_METHODS OFF)
 set(TAMM_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tamm)
 set(TAMM_TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR}/tests/)

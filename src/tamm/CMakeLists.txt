@@ -23,6 +23,26 @@ if(${PROJECT_NAME}_HAS_CUDA OR ${PROJECT_NAME}_HAS_HIP OR ${PROJECT_NAME}_HAS_DP
   # NOTE: hipcc compiles .cpp HIP code directly, and icpx compiles the SYCL
   # branch, so no LANGUAGE override is needed for HIP/DPCPP builds.
 endif()
+
+# USE_IRIS (top-level CMakeLists.txt, forwarded in TAMM_CXX_FLAGS with
+# -DTAMM_IRIS_INCLUDE_DIR=<IRIS include dir>): the GPU permute as an IRIS task in CUDA builds
+# (kernels/gpu_permute_iris.hpp).
+set(TAMM_IRIS_INCLUDE_DIR)
+if(${PROJECT_NAME}_HAS_CUDA AND " ${TAMM_CXX_FLAGS} " MATCHES " -DUSE_IRIS ")
+  if(" ${TAMM_CXX_FLAGS} " MATCHES " -DTAMM_IRIS_INCLUDE_DIR=([^ ;]+)")
+    set(TAMM_IRIS_INCLUDE_DIR "${CMAKE_MATCH_1}")
+  endif()
+  if(NOT EXISTS "${TAMM_IRIS_INCLUDE_DIR}/iris/iris_runtime.h")
+    message(FATAL_ERROR "USE_IRIS: no iris/iris_runtime.h in TAMM_IRIS_INCLUDE_DIR "
+                        "'${TAMM_IRIS_INCLUDE_DIR}' (from TAMM_CXX_FLAGS)")
+  endif()
+  message(STATUS "TAMM: GPU permute as IRIS tasks (IRIS headers in ${TAMM_IRIS_INCLUDE_DIR})")
+  list(APPEND tamm_gpu_SRCS kernels/gpu_permute_iris.cpp)
+  set_source_files_properties(kernels/gpu_permute_iris.cpp PROPERTIES
+                              INCLUDE_DIRECTORIES "${TAMM_IRIS_INCLUDE_DIR}")
+  # nvcc doesn't get TAMM_CXX_FLAGS: gpu_permute.cpp needs USE_IRIS for its hook.
+  set_source_files_properties(kernels/gpu_permute.cpp PROPERTIES COMPILE_DEFINITIONS USE_IRIS)
+endif()
 if(${PROJECT_NAME}_HAS_DPCPP)
   list(APPEND tamm_gpu_INCS sycl_device.hpp)
 endif()
@@ -86,6 +106,8 @@ set(TAMM_INCLUDES
     kernels/multiply.hpp
     kernels/tamm_blas.hpp
     kernels/gpu_permute.hpp
+    kernels/gpu_permute_kernel.hpp
+    kernels/gpu_permute_iris.hpp
     kernels/cpu_permute.hpp
     op_dag.hpp
     interfaces.hpp
@@ -128,5 +150,25 @@ set(TAMM_CFLAGS )
 set(TAMM_LFLAGS )
 
 cmsb_add_library(tamm TAMM_SRCS TAMM_INCLUDES TAMM_CFLAGS TAMM_LFLAGS)
+
+# The IRIS host2cuda launcher library for the permute, <prefix>/lib/tamm_permute.host2cuda.so
+# and the block multiply (kernels/gpu_permute_iris.host2cuda.cu; IRIS_KERNEL_HOST2CUDA at run
+# time). Hidden visibility:
+# only the launchers are exported.
+if(TAMM_IRIS_INCLUDE_DIR)
+  add_library(tamm_permute_host2cuda SHARED kernels/gpu_permute_iris.host2cuda.cu)
+  set_target_properties(tamm_permute_host2cuda PROPERTIES
+    OUTPUT_NAME "tamm_permute.host2cuda" PREFIX "" SUFFIX ".so"
+    CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Shared
+    CUDA_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+  target_include_directories(tamm_permute_host2cuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${TAMM_IRIS_INCLUDE_DIR} $<TARGET_PROPERTY:tamm,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(tamm_permute_host2cuda PRIVATE USE_CUDA USE_IRIS)
+  # block_multiply_host2cuda calls cuBLAS.
+  find_package(CUDAToolkit REQUIRED)
+  target_link_libraries(tamm_permute_host2cuda PRIVATE CUDA::cublas)
+  add_dependencies(tamm tamm_permute_host2cuda)
+  install(TARGETS tamm_permute_host2cuda LIBRARY DESTINATION lib)
+endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/tamm_config.cmake)

@@ -1,4 +1,8 @@
 #include "gpu_permute.hpp"
+#include "gpu_permute_kernel.hpp" // permute_kernel<T, Idx>
+#if defined(USE_IRIS) && defined(USE_CUDA)
+#include "gpu_permute_iris.hpp" // the permute as an IRIS task (TAMM_IRIS_PERMUTE)
+#endif
 
 #include "tamm_blas.hpp"
 
@@ -26,27 +30,6 @@ inline bool permute_scale_is_one(T scale) {
   else { return scale == T{1}; }
 }
 
-#if defined(USE_CUDA) || defined(USE_HIP)
-// One thread per output element, grid-stride loop: any total works with a
-// bounded grid, and the kernel never touches the caller's stream ordering
-// (no internal sync, no plan, no host round-trip).
-template<typename T, typename Idx>
-__global__ void
-#if defined(USE_CUDA) || defined(USE_HIP)
-__launch_bounds__(256)
-#endif
-  permute_kernel(T* out, const T* in, PermuteMeta meta, size_t total, double scale_re,
-                 double scale_im, bool accumulate) {
-  const size_t tid0   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for(size_t t = tid0; t < total; t += stride) {
-    const Idx    tid = static_cast<Idx>(t);
-    const size_t src = permute_src_index<Idx>(tid, meta);
-    const T      y   = permute_scaled<T>(in[src], scale_re, scale_im);
-    out[tid]         = accumulate ? permute_add<T>(out[tid], y) : y;
-  }
-}
-#endif // USE_CUDA || USE_HIP
 
 template<typename T>
 void permute(T* out, const T* in, int ndim, const size_t* outDims, const int* perm, T scale,
@@ -77,6 +60,11 @@ void permute(T* out, const T* in, int ndim, const size_t* outDims, const int* pe
     return;
   }
   EXPECTS(outDims != nullptr && perm != nullptr);
+#if defined(USE_IRIS) && defined(USE_CUDA)
+  // TAMM_IRIS_PERMUTE=1: the same kernel as an IRIS task (gpu_permute_iris.cpp). Returns false,
+  // having done nothing, when that path is off or doesn't apply.
+  if(iris_permute::permute<T>(out, in, ndim, outDims, perm, scale, accumulate, handle)) return;
+#endif
 
   const PermuteMeta meta  = permute_build_meta(ndim, outDims, perm);
   const size_t      total = permute_total(ndim, outDims);
@@ -93,11 +81,9 @@ void permute(T* out, const T* in, int ndim, const size_t* outDims, const int* pe
   }
 
 #if defined(USE_CUDA) || defined(USE_HIP)
-  // Bounded grid + stride loop (CUDA grid dims cap at 2^31-1, so a 1:1
-  // mapping is impossible for huge totals).
-  constexpr size_t block     = 256;
-  constexpr size_t maxBlocks = 1 << 20; // stride loop covers the rest
-  const size_t     nblocks   = std::min<size_t>((total + block - 1) / block, maxBlocks);
+  // Bounded grid + stride loop (gpu_permute_kernel.hpp).
+  constexpr size_t block   = permute_block;
+  const size_t     nblocks = permute_nblocks(total);
   if(permute_meta_fits32(meta, total)) {
     permute_kernel<T, uint32_t>
       <<<static_cast<unsigned>(nblocks), static_cast<unsigned>(block), 0, handle.first>>>(

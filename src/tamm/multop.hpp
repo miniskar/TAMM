@@ -554,11 +554,17 @@ public:
    * @param [in,out] cbuf host buffer of the block's size; the result is added to it
    * @param [in] keep_reduction_iter optional filter on reduction iterations (called only for
    * iterations with non-zero rhs1 and rhs2 blocks); an empty filter keeps every iteration
+   * @param [in] batch optional active IRIS batch (TAMM_IRIS_BLOCK=1) shared across C blocks
+   * @param [in] on_done with batch: runs once cbuf holds the result
+   * @return true when the result is deferred to batch (on_done runs later, after a flush);
+   * false when cbuf holds it on return (on_done is not called)
    */
-  void compute_block(const BufaccMaps& maps, ExecutionHW hw, gpuStream_t& thandle,
+  bool compute_block(const BufaccMaps& maps, ExecutionHW hw, gpuStream_t& thandle,
                      const IndexVector& itval, const IndexVector& translated_cblockid,
                      TensorElType1* cbuf, const BlockTimers& timers,
-                     const std::function<bool()>& keep_reduction_iter = {}) const {
+                     const std::function<bool()>&            keep_reduction_iter = {},
+                     kernels::IrisBlockBatch<TensorElType1>* batch               = nullptr,
+                     std::function<void()>                   on_done             = {}) const {
     auto ctensor = lhs_.tensor();
     auto atensor = rhs1_.tensor();
     auto btensor = rhs2_.tensor();
@@ -589,12 +595,25 @@ public:
     {
       LabelLoopNest inner_loop{maps.reduction_labels};
 
+      // TAMM_IRIS_BLOCK=1: the block multiplies go into an IRIS batch (kernels::IrisBlockBatch),
+      // the caller's (shared across C blocks) or a local one for this C block; otherwise one
+      // kernels::block_multiply per reduction iteration.
+      constexpr bool same_types = std::is_same_v<TensorElType1, TensorElType2> &&
+                                  std::is_same_v<TensorElType1, TensorElType3>;
+      kernels::IrisBlockBatch<TensorElType1>  local_batch;
+      kernels::IrisBlockBatch<TensorElType1>* ib = nullptr;
+      if constexpr(same_types) {
+        if(batch != nullptr && batch->active()) ib = batch;
+        else if(local_batch.begin(hw)) ib = &local_batch;
+      }
+      if(ib != nullptr) ib->open_c(cbuf, csize, ib == batch ? std::move(on_done) : std::function<void()>{});
+
       TensorElType1* cbuf_dev_ptr{nullptr};
       TensorElType1* cbuf_tmp_dev_ptr{nullptr};
 #if defined(USE_CUDA) || defined(USE_HIP) || defined(USE_DPCPP)
       std::span<TensorElType1> cbuf_dev_span;
       std::span<TensorElType1> cbuf_tmp_dev_span;
-      if(hw == ExecutionHW::GPU) {
+      if(hw == ExecutionHW::GPU && ib == nullptr) {
         cbuf_dev_ptr = (cbuf_dev_span = memDevicePool.allocate_span<TensorElType1>(csize)).data();
         cbuf_tmp_dev_ptr =
           (cbuf_tmp_dev_span = memDevicePool.allocate_span<TensorElType1>(csize)).data();
@@ -683,6 +702,16 @@ public:
         for(const auto v: adims) { adims_sz.push_back(v); }
         for(const auto v: bdims) { bdims_sz.push_back(v); }
 
+        if constexpr(same_types) {
+          if(ib != nullptr) {
+            TimerGuard tg_bc{timers.bc};
+            // The batch owns abuf/bbuf now and frees them when their task is done.
+            ib->add(thandle, alpha_, cscale, abuf_span, adims_sz, rhs1_int_labels_, bbuf_span,
+                    bdims_sz, rhs2_int_labels_, cdims_sz, lhs_int_labels_);
+            slc++;
+            continue;
+          }
+        }
         // A*B
         {
           TimerGuard tg_bc{timers.bc};
@@ -716,6 +745,13 @@ public:
         memHostPool.deallocate(abuf_span);
         memHostPool.deallocate(bbuf_span);
       } // end of reduction loop
+      if(ib != nullptr) {
+        TimerGuard tg_bc{timers.bc};
+        ib->close_c(thandle);
+        if(ib == batch) return true; // completed by a later flush
+        ib->flush(thandle);          // cbuf += C
+        return false;
+      }
 
 #if defined(USE_CUDA) || defined(USE_HIP) || defined(USE_DPCPP)
       // copy to host
@@ -742,6 +778,7 @@ public:
     }
 
     ab.reset();
+    return false;
   }
 
   void execute_bufacc(ExecutionContext& ec, ExecutionHW hw = ExecutionHW::CPU) {
@@ -764,6 +801,13 @@ public:
 #else
     gpuStream_t thandle{};
 #endif
+
+    // TAMM_IRIS_BLOCK=1: this rank's C blocks go to IRIS in shared batches (compute_block), each
+    // finished C block is added to the tensor when its batch is done; flushed after the loop.
+    kernels::IrisBlockBatch<TensorElType1> iris_batch;
+    if constexpr(std::is_same_v<TensorElType1, TensorElType2> &&
+                 std::is_same_v<TensorElType1, TensorElType3>)
+      iris_batch.begin(hw);
 
     // function to compute one block
     auto lambda = [&](const IndexVector itval) { // i, j
@@ -790,15 +834,16 @@ public:
       };
 #endif
 
-      compute_block(maps, hw, thandle, itval, translated_cblockid, cbuf, timers,
-                    keep_reduction_iter);
-
-      {
-        TimerGuard tg_add{&oprof.multOpAddTime};
-        ctensor.add(translated_cblockid, {cbuf, csize});
-      }
-
-      memHostPool.deallocate(cbuf_span);
+      auto add_to_c = [ctensor, translated_cblockid, cbuf_span, &oprof, &memHostPool]() mutable {
+        {
+          TimerGuard tg_add{&oprof.multOpAddTime};
+          ctensor.add(translated_cblockid, {cbuf_span.data(), cbuf_span.size()});
+        }
+        memHostPool.deallocate(cbuf_span);
+      };
+      if(!compute_block(maps, hw, thandle, itval, translated_cblockid, cbuf, timers,
+                        keep_reduction_iter, &iris_batch, add_to_c))
+        add_to_c();
     };
     //@todo use a scheduler
     //@todo make parallel
@@ -841,6 +886,10 @@ public:
       }
     }
 #endif
+    {
+      TimerGuard tg_bc{timers.bc};
+      iris_batch.flush(thandle);
+    }
   }
 
 #if 0
